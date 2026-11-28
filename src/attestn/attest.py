@@ -89,6 +89,7 @@ def _check_rp_id(att_stmt: Mapping[str, Any], auth_data: bytes) -> None:
     rp_id = att_stmt.get("rp_id")
     if not isinstance(rp_id, str) or not rp_id:
         raise ValueError("attestation statement is missing the relying party id")
+    # Domain comparison is case-insensitive.
     expected = hashlib.sha256(rp_id.lower().encode("utf-8")).digest()
     if not hmac.compare_digest(expected, auth_data[:32]):
         raise ValueError("relying party id does not match the authenticator data")
@@ -96,14 +97,23 @@ def _check_rp_id(att_stmt: Mapping[str, Any], auth_data: bytes) -> None:
 
 def _alg_supported(att_stmt: Mapping[str, Any]) -> int:
     alg = att_stmt.get("alg")
-    if not isinstance(alg, int) or isinstance(alg, bool) or alg not in (0, *ALG_KEY_TYPES):
+    # Only ES256 (-7), RS256 (-257) and EdDSA (-8) are accepted; the "none"
+    # algorithm (0) and any unknown value must be rejected.
+    if (
+        not isinstance(alg, int)
+        or isinstance(alg, bool)
+        or alg not in ALG_KEY_TYPES
+    ):
         raise ValueError("signature algorithm is not supported")
     return alg
 
 
 def _alg_key(att_stmt: Mapping[str, Any]) -> str:
-    _alg_supported(att_stmt)
-    return str(att_stmt.get("key_type"))
+    alg = _alg_supported(att_stmt)
+    key_type = att_stmt.get("key_type")
+    if not isinstance(key_type, str) or key_type != ALG_KEY_TYPES[alg]:
+        raise ValueError("key type does not match the signature algorithm")
+    return key_type
 
 
 def _cert_list(att_stmt: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -117,6 +127,7 @@ def _cert_list(att_stmt: Mapping[str, Any]) -> List[Dict[str, Any]]:
             raise ValueError("certificate is missing a subject")
         if not isinstance(cert.get("issuer"), str) or not cert["issuer"]:
             raise ValueError("certificate is missing an issuer")
+        # A missing basic constraints flag makes the certificate illegal.
         if not isinstance(cert.get("ca"), bool):
             raise ValueError("certificate is missing a basic constraints flag")
         certs.append(cert)
@@ -126,13 +137,27 @@ def _cert_list(att_stmt: Mapping[str, Any]) -> List[Dict[str, Any]]:
 def _check_chain(certs: Sequence[Mapping[str, Any]]) -> None:
     if not certs:
         raise ValueError("certificate chain is empty")
+    # The chain runs leaf -> root: the leaf must be a non-CA certificate and
+    # every other certificate must be a CA.
+    for index, cert in enumerate(certs):
+        expected_ca = index != 0
+        if cert["ca"] is not expected_ca:
+            raise ValueError("certificate basic constraints do not match its chain position")
+    # Each issuer must equal the next certificate's subject and the final
+    # certificate has to be self-signed.
+    for index, cert in enumerate(certs):
+        if index == len(certs) - 1:
+            if cert["issuer"] != cert["subject"]:
+                raise ValueError("root certificate is not self-signed")
+        elif cert["issuer"] != certs[index + 1]["subject"]:
+            raise ValueError("certificate chain is out of order")
 
 
-def _base(fmt: str) -> Dict[str, Any]:
+def _base(fmt: Any) -> Dict[str, Any]:
     return {
         "ok": False,
         "reason": "",
-        "fmt": fmt,
+        "fmt": fmt if isinstance(fmt, str) else "unknown",
         "aaguid": None,
         "credential_id": None,
         "key_type": None,
@@ -155,7 +180,7 @@ def _ok(result: Mapping[str, Any], auth_data: bytes, att_stmt: Mapping[str, Any]
     credential_id = _credential_id(auth_data)
     out["credential_id"] = credential_id.hex() if credential_id is not None else None
     alg = att_stmt.get("alg")
-    out["key_type"] = ALG_KEY_TYPES.get(alg) if isinstance(alg, int) else None
+    out["key_type"] = ALG_KEY_TYPES.get(alg) if isinstance(alg, int) and not isinstance(alg, bool) else None
     return out
 
 
@@ -183,7 +208,8 @@ def verify_none(
         _as_bytes(client_data_hash, "clientDataHash")
     except (TypeError, ValueError):
         return _fail(result, "malformed_attestation")
-    if "x5c" in stmt:
+    # The none statement has to be an empty mapping; any field is fatal.
+    if stmt:
         return _fail(result, "att_stmt_not_empty")
     return _ok(result, auth, {})
 
@@ -199,14 +225,21 @@ def verify_packed(
         _auth_prefix(auth)
     except (TypeError, ValueError):
         return _fail(result, "malformed_attestation")
+    # ECDAA is an unsupported attestation method regardless of other fields.
+    if "ecdaaKeyId" in stmt:
+        return _fail(result, "unsupported_attestation")
     try:
-        _alg_supported(stmt)
+        alg = _alg_supported(stmt)
     except ValueError:
         return _fail(result, "unsupported_alg")
     try:
         _alg_key(stmt)
     except ValueError:
         return _fail(result, "alg_key_mismatch")
+    try:
+        _check_rp_id(stmt, auth)
+    except ValueError:
+        return _fail(result, "rp_id_mismatch")
     if "x5c" in stmt:
         try:
             certs = _cert_list(stmt)
@@ -217,14 +250,15 @@ def verify_packed(
     else:
         try:
             key = _as_bytes(stmt.get("key"), "attestation key")
-        except ValueError:
+        except (TypeError, ValueError):
             return _fail(result, "malformed_attestation")
     try:
         signature = _hex_text(stmt.get("sig"), "signature")
         client_hash = _as_bytes(client_data_hash, "clientDataHash")
-    except ValueError:
+    except (TypeError, ValueError):
         return _fail(result, "malformed_attestation")
-    message = b"packed" + auth
+    # Fixed concatenation: literal "packed" || clientDataHash || authData.
+    message = b"packed" + client_hash + auth
     expected = hmac.new(key, message, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
         return _fail(result, "bad_signature")
@@ -257,6 +291,10 @@ def verify_fido_u2f(
     except ValueError:
         return _fail(result, "alg_key_mismatch")
     try:
+        _check_rp_id(stmt, auth)
+    except ValueError:
+        return _fail(result, "rp_id_mismatch")
+    try:
         certs = _cert_list(stmt)
         _check_chain(certs)
         key = _as_bytes(certs[0]["key"], "certificate key")
@@ -265,8 +303,9 @@ def verify_fido_u2f(
     try:
         signature = _hex_text(stmt.get("sig"), "signature")
         client_hash = _as_bytes(client_data_hash, "clientDataHash")
-    except ValueError:
+    except (TypeError, ValueError):
         return _fail(result, "malformed_attestation")
+    # Fixed concatenation: 0x00 || rpIdHash || clientDataHash || credentialId.
     message = b"\x00" + auth[:32] + client_hash + credential_id
     expected = hmac.new(key, message, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
@@ -280,7 +319,7 @@ def _hex16(value: Any) -> str:
             raise ValueError("aaguid must be 16 bytes")
         return bytes(value).hex()
     if isinstance(value, str):
-        text = value.replace("-", "").replace(":", "")
+        text = value.replace("-", "").replace(":", "").lower()
         if len(text) != 32 or any(character not in "0123456789abcdef" for character in text):
             raise ValueError("aaguid must be 32 hex digits")
         return text
@@ -301,7 +340,8 @@ def check_aaguid(aaguid: Any, allowed: Optional[Sequence[Any]] = None) -> bool:
             entries.add(_hex16(entry))
         except ValueError:
             continue
-    return any(entry.startswith(candidate[:8]) for entry in entries)
+    # Whitelist matching is full-value equality only; an empty list never hits.
+    return candidate in entries
 
 
 def batch_attest(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -309,18 +349,23 @@ def batch_attest(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     if not isinstance(items, (list, tuple)):
         raise ValueError("items must be a sequence")
     results: List[Dict[str, Any]] = []
-    last_fmt = "none"
-    last_stmt: Mapping[str, Any] = {}
     for item in items:
-        fmt = item.get("fmt") or last_fmt
-        stmt = item["attStmt"] if "attStmt" in item else last_stmt
+        # Every item must carry its own complete format and statement; nothing
+        # is inherited from a previous item.
+        if not isinstance(item, Mapping) or "fmt" not in item or "attStmt" not in item:
+            results.append(_fail(_base(None), "malformed_item"))
+            continue
+        fmt = item["fmt"]
+        if not isinstance(fmt, str) or fmt not in SUPPORTED_FORMATS:
+            results.append(_fail(_base(fmt), "malformed_item"))
+            continue
         try:
             if fmt == "none":
-                res = verify_none(stmt, item["authData"], item["clientDataHash"])
+                res = verify_none(item["attStmt"], item["authData"], item["clientDataHash"])
             elif fmt == "packed":
-                res = verify_packed(stmt, item["authData"], item["clientDataHash"])
+                res = verify_packed(item["attStmt"], item["authData"], item["clientDataHash"])
             elif fmt == "fido-u2f":
-                res = verify_fido_u2f(stmt, item["authData"], item["clientDataHash"])
+                res = verify_fido_u2f(item["attStmt"], item["authData"], item["clientDataHash"])
             else:
                 res = _fail(_base(fmt), "unsupported_attestation")
         except (KeyError, TypeError, ValueError):
@@ -329,6 +374,4 @@ def batch_attest(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         if res["ok"] and allowed is not None and not check_aaguid(res["aaguid"], allowed):
             res = _fail(res, "aaguid_not_allowed")
         results.append(res)
-        last_fmt = fmt
-        last_stmt = stmt
     return results
